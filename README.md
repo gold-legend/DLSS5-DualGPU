@@ -11,7 +11,7 @@
 
 ## 2026-12-31 白银之城运行包与实测（先看这里）
 
-- **完整运行包（GitHub Release 附件）**：`MGPU-Prism-SilverPalace-20261231-Full-Runtime.zip`，490.8 MB，286 entries，SHA-256 `52A19CB937DEDE7557AEA5E0515066F85D8CC579CB92475BAAAA808153444E55`；包内 DLL SHA-256 `6871A743A314672E1BF8F6AA4924F7275A4A61BEDD367890B854BB41770BD73C`。下载入口：[Releases](https://github.com/gold-legend/Dual-GPU-DLSS-5-china-FG/releases/latest)。
+- **完整运行包（GitHub Release 附件）**：`MGPU-Prism-SilverPalace-20261231-Full-Runtime.zip`，490.8 MB，286 entries，SHA-256 `52A19CB937DEDE7557AEA5E0515066F85D8CC579CB92475BAAAA808153444E55`；包内 DLL SHA-256 `6871A743A314672E1BF8F6AA4924F7275A4A61BEDD367890B854BB41770BD73C`。下载入口：[Releases](https://github.com/gold-legend/DLSS5-DualGPU/releases/latest)。
 - **本次实测角色**：RTX 5060 Ti 负责《白银之城》游戏渲染与输入；**RTX 3070 Ti 负责桥接 / DLSS-NR / 自建 SR / Prism Finish / 4K 显示输出**（以 `mgpu/last_launch.ini` 为准，与旧文档中《影之刃零》的卡序相反）。
 - **配置**：4K 输出 3840×2160，`NRCadence=6`（1.5 帧模式），`C15AntiFlicker=0`，`C15AutoFallback=0`，`Finish=1`，`PreSR=1`，`UIRedirect=1`，`MVec=3`，`Present=nr`。
 - **3070 Ti 日志实测（2026-12-31 01:27–01:36，94 条 `[PACE]` 采样，非独立 benchmark）**：
