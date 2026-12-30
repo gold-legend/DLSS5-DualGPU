@@ -228,9 +228,9 @@ if (dot(v, v) < snap * snap) v = 0;
 
 文件名：`MGPU-Prism-SilverPalace-20261231-Full-Runtime.zip`
 
-- 大小：490.8 MB（286 entries）
-- SHA-256：`52A19CB937DEDE7557AEA5E0515066F85D8CC579CB92475BAAAA808153444E55`
-- 包内 DLL SHA-256：`6871A743A314672E1BF8F6AA4924F7275A4A61BEDD367890B854BB41770BD73C`
+- 大小：514,629,630 字节（约 490.8 MB，286 entries）
+- SHA-256：`AB4A3E19A2A542926006F5C5A96128004B95BEB47BC93B91E247E3C4B7BCDAEA`
+- 包内 DLL SHA-256：`9EEEFD3DC3AF18DCA2E8CEBA3EFB7EF114688F88495810C88E658B61E6D7003B`
 - 包含：最新 `mgpu_bridge.addon64`（含二次元复用帧修复与 1.5 帧页面）、白银之城 `mgpu.ini`、`configs/silver-palace.ini`、全部中文面板配置、`panel_simple.txt`、`mgpu_panel.ini`、`mgpu_finish_grade.ini`、`gpu1.ini`、ReShade 配置、`MFGAdaUnlock.ini`、`d3d12.dll`、`D3D12/`、`033-runtime/`、`reshade-shaders/`、完整 `mgpu/`（含 `nvngx_dlssnr.dll`、`_p1.dll`、`nr_model/`、`vk_nr.dll` 与 PTX/SPIR-V）、`licenses/`、`README.txt`、`SHA256SUMS.txt`。
 
 GitHub 仓库按 `.gitignore` 不提交构建产物与二进制（`build*/`、`*.addon64`、`*.dll`）；490 MB 压缩包也不直接提交到普通 Git（单文件上限 100 MB），而是作为 GitHub Release 附件发布。完整可运行文件以 Release 附件与包内 `SHA256SUMS.txt` 为准。

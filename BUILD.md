@@ -26,5 +26,5 @@ cmake --build build-release --config Release
 
 ## 校验
 
-- 目标 DLL 字节数：`2207232`；
-- 目标 SHA-256：`DEE4032CEB0EBBDFD4D3F39941DBDEDD5923C657FFC5C4AA2D8FC9DB29F4B429`（重编译可能因 PE 时间戳略变，但同源版本体积与行为一致）。
+- 目标 DLL 字节数：`2208256`；
+- 目标 SHA-256：`9EEEFD3DC3AF18DCA2E8CEBA3EFB7EF114688F88495810C88E658B61E6D7003B`（重编译可能因 PE 时间戳略变，但同源版本体积与行为一致）。
