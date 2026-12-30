@@ -1052,7 +1052,7 @@ void *dcomp_game_hwnd()
 // allocator, command list, fence, fence event. The factory is local -
 // CreateSwapChainForHwnd and MakeWindowAssociation are the only things
 // that need it, and the swapchain holds its own reference to it.
-static std::atomic<unsigned> g_present_vsync{1u};
+static std::atomic<unsigned> g_present_vsync{0u};
 // [2026-12-28][LR nonblocking present] In LatestReady the worker thread must
 // keep polling the GPU1 completion fence at ~1 ms granularity while the output
 // is paced at 60 Hz.  A blocking Present(1,0) parks that same thread for the
@@ -10807,7 +10807,7 @@ namespace
         unsigned long long local_nr_cpu_failures = 0;
 
         unsigned signal_at = 0;            // ini SignalAt: 0 effects, 1 present
-        unsigned present_vsync = 1;        // ini PresentVsync: 1 = Present(1,0)
+        unsigned present_vsync = 0;        // ini PresentVsync: 0 = Present(0,0) immediate (default), 1 = Present(1,0)
         unsigned sr_snippet = 1;           // ini SRSnippet: 1 driver, 0 game's
 
         // ---- V27: LIVE PRESET / QUALITY, STAGE AND COMMIT ----
@@ -13035,7 +13035,7 @@ namespace
         "Frames=0\n"
         "CloseGameWithBridge=1\n"
         "Present=nr\n"
-        "PresentVsync=1\n"
+        "PresentVsync=0\n"
         "Window=FIT\n"
         "Monitor=auto\n"
         "NoActivate=2\n"
@@ -28022,7 +28022,7 @@ void stream_request()
                 s.sr_on = 0u;
             }
             s.signal_at    = (unsigned)ini_read_signal_at();
-            s.present_vsync = (unsigned)ini_read_sr_int("PresentVsync", 1, 0, 1);
+            s.present_vsync = (unsigned)ini_read_sr_int("PresentVsync", 0, 0, 1);
             s.sr_snippet    = (unsigned)ini_read_sr_int("SRSnippet", 1, 0, 1);
             s.rw_on         = (unsigned)ini_read_sr_int("RingWindow", 0, 0, 1);
             if (s.rw_on != 0u) s.rw = stream_state::RW_MIN;   // start at 2 frames, not RING: prefetch needs an arrived next frame immediately
