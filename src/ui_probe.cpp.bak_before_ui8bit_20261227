@@ -1,0 +1,643 @@
+// ui_probe.cpp - observe-only D3D12 draw/RT probe used to locate the game's
+// UI pass on the path towards a cross-adapter UI layer. Enabled by UIProbe=1.
+// It changes nothing on the game device: bind/draw callbacks only count and
+// log; draw callbacks return false so ReShade forwards every call unchanged.
+
+#include "ui_probe.hpp"
+#include "diag.hpp"
+#include "gpu1_context.hpp"   // ui_ini_read
+
+#include <reshade.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+
+namespace mgpu::ui_probe
+{
+namespace
+{
+    std::atomic<bool> g_on{false};
+    std::atomic<bool> g_verbose{false};   // UIProbe=1: census reports; UIRedirect alone is quiet
+    std::atomic<unsigned long long> g_frame{0};
+    std::atomic<bool> g_log_frames{false};
+    std::atomic<unsigned long long> g_binds{0};
+    std::atomic<unsigned long long> g_draws{0};
+    std::atomic<bool> g_first_bind{false};
+    std::atomic<bool> g_first_draw{false};
+    std::mutex g_cs;
+
+    unsigned g_w = 0, g_h = 0;
+    reshade::api::device *g_dev = nullptr;
+    void *g_chain = nullptr;
+    bool g_registered = false;
+
+    struct rt_stat
+    {
+        unsigned long long handle = 0;
+        unsigned w = 0, h = 0, fmt = 0;
+        unsigned long long binds = 0;
+        unsigned long long draws = 0;
+        unsigned long long tiny = 0;   // UI-like tiny draws (<= 24 vertices/indices)
+        unsigned long long vertices = 0;
+        unsigned long long indices = 0;
+        unsigned long long last_frame = 0;
+    };
+    rt_stat g_rt[192];
+
+    struct tl_epoch
+    {
+        unsigned long long handle = 0;
+        unsigned w = 0, h = 0, fmt = 0;
+        unsigned long long draws = 0, tiny = 0, vertices = 0, indices = 0;
+        unsigned long long first_frame = 0;
+    };
+    thread_local tl_epoch tl_cur;
+    thread_local unsigned long long tl_pipe = 0;
+    thread_local reshade::api::rect tl_scissor{};
+    thread_local bool tl_ui_session = false;
+    thread_local unsigned tl_bb_draws = 0;
+    thread_local bool tl_in_api = false;
+    // UIX2: a frame's UI can be submitted in several backbuffer bind sessions
+    // (the HUD skill icons are one of them). The UI layer must be cleared once
+    // per frame - when the scene composite draw is skipped - and every later
+    // backbuffer draw in the frame is appended to the SAME UI layer.
+    thread_local bool tl_clear_pending = true;
+    thread_local unsigned tl_sessions_epoch = 0;
+    thread_local unsigned long long tl_ui_epoch = ~0ull;
+    // UI sessions: per-frame, not per-session. The scene composite is the FIRST
+    // backbuffer draw of the frame; every later backbuffer draw - in ANY bind
+    // session (the blood bottle and skill icons are drawn in their own sessions) -
+    // is UI and goes to the private UI RT. The UI RT is cleared ONCE per frame on
+    // the first UI draw, so later sessions append instead of erasing the earlier
+    // HUD. (The old per-session skip+clear dropped each later session's first
+    // draw - the icon itself - and wiped everything before it.)
+    thread_local bool tl_scene_skipped = false;   // this frame's scene composite has been kept on the BB
+    thread_local bool tl_frame_started = false;   // a backbuffer draw was already classified this frame
+    thread_local unsigned long long tl_frame_id = ~0ull;   // g_frame this thread's state belongs to
+    thread_local unsigned tl_scene_done = 0u;   // per-target first (scene) draw kept this frame
+    std::atomic<bool> g_multi_said{false};
+    std::atomic<unsigned long long> g_bb{0};
+    // True while the pre-DLSS scene colour has content. Defaults true so the
+    // first draw is kept on the game backbuffer (scene composite) until the
+    // luma probe proves the scene is blank.
+    std::atomic<bool> g_scene_live{true};
+    // The real swapchain back buffers (3 with triple buffering). The game also
+    // renders other 3840x2160 R10G10B10A2 off-screen targets (one fullscreen
+    // vtx-3 pass each frame BEFORE the scene composite); those must never be
+    // mistaken for the back buffer, must never be redirected and must never
+    // consume the frame's first-draw slot - doing so sent the real scene
+    // composite into the private UI RT and left the screen with no UI.
+    std::atomic<unsigned long long> g_bbh[8];
+    std::atomic<unsigned> g_bbn{0};
+    // UIX3: some titles (Silver Palace under PreSR) render the final 4K scene+HUD
+    // composite into an internal rotating 4K R10G10B10A2 target and COPY that to
+    // the swapchain backbuffer, so the swapchain backbuffer itself receives zero
+    // draws and redirecting only swapchain handles captures nothing (redir=0).
+    // Learn those final targets from the last 4K fmt-24 draw of each frame; they
+    // join the same "first draw is scene, later draws are UI" classification.
+    std::atomic<unsigned long long> g_fin_h[8];
+    std::atomic<unsigned> g_finn{0};
+    // Per-frame 4K fmt24 draw tally: the final scene+HUD target receives the
+    // scene composite plus the UI draws (>=2/frame); offscreen 4K targets that
+    // share the same format receive one fullscreen draw/frame, so counting
+    // draws distinguishes the real final target even when an offscreen pass is
+    // recorded after it.
+    std::atomic<unsigned long long> g_tally_h[16];
+    std::atomic<unsigned> g_tally_n[16];
+    std::atomic<unsigned> g_tally_u[16];   // UI-shaped draws that also use a partial scissor
+    // R362: a candidate final target must win in >=4 separate frames before it is
+    // cached. A transient fade/post-process target seen in a single frame must
+    // never be redirected afterwards (Silver Palace FINAL TARGET #4 hangs GPU 1).
+    unsigned long long g_conf_h[16] = {};
+    unsigned g_conf_n[16] = {};
+    bool scissor_is_full();
+
+    void note_4k_target(unsigned long long h, bool ui_like)
+    {
+        // R361: only UI-shaped draws count. 3D geometry passes can also land on
+        // a 4K fmt24 target (Silver Palace 2026-12-27: two such targets with
+        // ~1800-vertex draws, one draw per bind); tallying those let one of them
+        // win a frame with 2 draws, get cached as "FINAL TARGET #4", and redirect
+        // the game's 3D pass into the private UI RT -> device hung on GPU 1.
+        if (!ui_like) return;
+        for (unsigned i = 0; i < 16u; ++i)
+        {
+            if (g_tally_h[i].load(std::memory_order_relaxed) == h)
+            {
+                g_tally_n[i].fetch_add(1u, std::memory_order_relaxed);
+                if (!scissor_is_full())
+                    g_tally_u[i].fetch_add(1u, std::memory_order_relaxed);
+                return;
+            }
+        }
+        for (unsigned i = 0; i < 16u; ++i)
+        {
+            unsigned long long expect = 0ull;
+            if (g_tally_h[i].compare_exchange_strong(expect, h, std::memory_order_relaxed))
+            {
+                g_tally_n[i].store(1u, std::memory_order_relaxed);
+                g_tally_u[i].store(scissor_is_full() ? 0u : 1u, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
+
+    unsigned long long take_frame_final_target()
+    {
+        unsigned long long best_h = 0ull;
+        unsigned best_n = 0u, best_u = 0u;
+        for (unsigned i = 0; i < 16u; ++i)
+        {
+            const unsigned n = g_tally_n[i].load(std::memory_order_relaxed);
+            const unsigned u = g_tally_u[i].load(std::memory_order_relaxed);
+            const unsigned long long h = g_tally_h[i].load(std::memory_order_relaxed);
+            if (h != 0ull && n > best_n) { best_n = n; best_u = u; best_h = h; }
+            g_tally_n[i].store(0u, std::memory_order_relaxed);
+            g_tally_h[i].store(0ull, std::memory_order_relaxed);
+            g_tally_u[i].store(0u, std::memory_order_relaxed);
+        }
+        // R361: a final scene+HUD composite receives ~15-24 tiny (<=24 verts/indices)
+        // UI draws per frame (measured: 77000 tiny / 5100 frames over 3 rotating
+        // targets). Requiring >=4 UI-shaped draws per frame filters out 4K fmt24
+        // 3D passes that only ever produce 1 draw per bind.
+        // R362: also require at least one PARTIAL-SCISSOR draw. Full-screen
+        // post-process chains draw 3-4 vertex full-screen passes and must never be
+        // mistaken for the HUD composite; a single transient frame must not latch.
+        if (best_h == 0ull || best_n < 4u || best_u < 1u) return 0ull;
+        for (unsigned i = 0; i < 16u; ++i)
+        {
+            if (g_conf_h[i] == best_h)
+            {
+                ++g_conf_n[i];
+                // 4 frame wins (not just 2): the 3 real ring targets win every
+                // frame from the start; a transient 4K fade/post target that
+                // happened to receive a few small UI draws must not be latched.
+                return (g_conf_n[i] >= 4u) ? best_h : 0ull;
+            }
+        }
+        for (unsigned i = 0; i < 16u; ++i)
+        {
+            if (g_conf_h[i] == 0ull)
+            {
+                g_conf_h[i] = best_h;
+                g_conf_n[i] = 1u;
+                return 0ull;   // need a second winning frame before caching
+            }
+        }
+        return 0ull;
+    }
+
+    void cache_backbuffers(reshade::api::swapchain *sc)
+    {
+        if (sc == nullptr) return;
+        const uint32_t n = std::min<uint32_t>(sc->get_back_buffer_count(), 8u);
+        g_bbn.store(0u, std::memory_order_relaxed);
+        for (uint32_t i = 0; i < n; ++i)
+            g_bbh[i].store(sc->get_back_buffer(i).handle, std::memory_order_relaxed);
+        g_bbn.store(n, std::memory_order_relaxed);
+    }
+
+    void cache_final_target(unsigned long long h)
+    {
+        if (h == 0) return;
+        const unsigned n = g_finn.load(std::memory_order_relaxed);
+        for (unsigned i = 0; i < n; ++i)
+            if (g_fin_h[i].load(std::memory_order_relaxed) == h) return;
+        if (n >= 8u) return;
+        g_fin_h[n].store(h, std::memory_order_relaxed);
+        g_finn.store(n + 1u, std::memory_order_relaxed);
+        char l[200];
+        snprintf(l, sizeof l,
+                 "[UIP] FINAL TARGET #%u cached: 4K fmt24 rt=0x%016llX receives the scene+HUD composite "
+                 "(UI redirect now follows it)", n + 1u, h);
+        mgpu::diag::info(l);
+    }
+
+    bool is_backbuffer(unsigned long long h)
+    {
+        const unsigned n = g_bbn.load(std::memory_order_relaxed);
+        for (unsigned i = 0; i < n; ++i)
+            if (g_bbh[i].load(std::memory_order_relaxed) == h) return true;
+        const unsigned fn = g_finn.load(std::memory_order_relaxed);
+        for (unsigned i = 0; i < fn; ++i)
+            if (g_fin_h[i].load(std::memory_order_relaxed) == h) return true;
+        return false;
+    }
+
+    int target_index(unsigned long long h)
+    {
+        const unsigned n = g_bbn.load(std::memory_order_relaxed);
+        for (unsigned i = 0; i < n; ++i)
+            if (g_bbh[i].load(std::memory_order_relaxed) == h) return (int)i;
+        const unsigned fn = g_finn.load(std::memory_order_relaxed);
+        for (unsigned i = 0; i < fn; ++i)
+            if (g_fin_h[i].load(std::memory_order_relaxed) == h) return (int)(8u + i);
+        return -1;
+    }
+    std::atomic<bool> g_redirect{false};
+    std::atomic<unsigned long long> g_redir_draws{0};
+    std::atomic<unsigned long long> g_redir_sessions{0};
+    reshade::api::resource g_ui_res{};
+    reshade::api::resource_view g_ui_rtv{};
+    bool g_ui_ready = false;
+
+    void stat_add(unsigned long long handle, unsigned w, unsigned h, unsigned fmt,
+                  unsigned long long draws, unsigned long long tiny,
+                  unsigned long long vertices, unsigned long long indices,
+                  unsigned long long frame, bool log_line)
+    {
+        if (handle == 0 || draws == 0) return;
+        if (w * 2u < g_w || h * 2u < g_h) return;   // only half-screen and above
+        {
+            std::lock_guard<std::mutex> lk(g_cs);
+            rt_stat *slot = nullptr;
+            for (auto &e : g_rt)
+                if (e.handle == handle) { slot = &e; break; }
+            if (slot == nullptr)
+                for (auto &e : g_rt)
+                    if (e.handle == 0) { slot = &e; break; }
+            if (slot != nullptr)
+            {
+                if (slot->handle != handle)
+                {
+                    *slot = rt_stat{};
+                    slot->handle = handle;
+                }
+                slot->w = w; slot->h = h; slot->fmt = fmt;
+                slot->binds += 1;
+                slot->draws += draws;
+                slot->tiny += tiny;
+                slot->vertices += vertices;
+                slot->indices += indices;
+                slot->last_frame = frame;
+            }
+        }
+        if (log_line)
+        {
+            char l[260];
+            snprintf(l, sizeof l,
+                "[UIP] EPOCH f=%llu rt=0x%016llX %ux%u fmt=%u draws=%llu tiny=%llu vertices=%llu indices=%llu",
+                frame, handle, w, h, fmt, draws, tiny, vertices, indices);
+            mgpu::diag::info(l);
+        }
+    }
+
+    void flush_tl()
+    {
+        if (tl_cur.handle == 0) return;
+        if (!g_verbose.load(std::memory_order_relaxed)) { tl_cur = tl_epoch{}; return; }
+        const unsigned long long f = g_frame.load(std::memory_order_relaxed);
+        const bool logit = g_log_frames.load(std::memory_order_relaxed);
+        stat_add(tl_cur.handle, tl_cur.w, tl_cur.h, tl_cur.fmt,
+                 tl_cur.draws, tl_cur.tiny, tl_cur.vertices, tl_cur.indices,
+                 f, logit);
+        tl_cur = tl_epoch{};
+    }
+
+    void report(unsigned long long f)
+    {
+        rt_stat snap[192];
+        {
+            std::lock_guard<std::mutex> lk(g_cs);
+            memcpy(snap, g_rt, sizeof snap);
+        }
+        char l[320];
+        snprintf(l, sizeof l,
+            "[UIP] REPORT f=%llu screen=%ux%u bb=0x%016llX events: binds=%llu draws=%llu redir_draws=%llu sessions=%llu ui=0x%016llX | full/large RTs (draws desc)",
+            f, g_w, g_h, g_bb.load(std::memory_order_relaxed),
+            g_binds.load(std::memory_order_relaxed),
+            g_draws.load(std::memory_order_relaxed),
+            g_redir_draws.load(std::memory_order_relaxed),
+            g_redir_sessions.load(std::memory_order_relaxed),
+            g_ui_res.handle);
+        mgpu::diag::info(l);
+        // top 14 by draws, only live-ish entries (seen within the last 900 frames)
+        for (unsigned rank = 0; rank < 14u; ++rank)
+        {
+            rt_stat *best = nullptr;
+            for (auto &e : snap)
+            {
+                if (e.handle == 0 || e.draws == 0) continue;
+                if (f > 900ull && e.last_frame + 900ull < f) continue;
+                if (best == nullptr || e.draws > best->draws) best = &e;
+            }
+            if (best == nullptr) break;
+            snprintf(l, sizeof l,
+                "[UIP] RT#%u rt=0x%016llX %ux%u fmt=%u binds=%llu draws=%llu tiny=%llu vertices=%llu indices=%llu lastf=%llu",
+                rank, best->handle, best->w, best->h, best->fmt,
+                best->binds, best->draws, best->tiny, best->vertices, best->indices, best->last_frame);
+            mgpu::diag::info(l);
+            best->draws = 0;   // mark printed
+        }
+    }
+
+    void on_bind_rtv_dsv(reshade::api::command_list *cl, uint32_t count,
+                         const reshade::api::resource_view *rtvs, reshade::api::resource_view)
+    {
+        if (!g_on.load(std::memory_order_relaxed)) return;
+        if (tl_in_api) return;
+        const bool verbose = g_verbose.load(std::memory_order_relaxed);
+        if (verbose)
+        {
+            g_binds.fetch_add(1, std::memory_order_relaxed);
+            if (!g_first_bind.exchange(true, std::memory_order_relaxed))
+                mgpu::diag::info("[UIP] first bind_render_targets event seen");
+            flush_tl();
+        }
+        else tl_cur = tl_epoch{};
+        tl_ui_session = false;
+        tl_bb_draws = 0;
+        if (count == 0 || rtvs == nullptr || cl == nullptr) return;
+        reshade::api::device *dev = cl->get_device();
+        g_dev = dev;
+        if (dev == nullptr) return;
+        const reshade::api::resource r = dev->get_resource_from_view(rtvs[0]);
+        if (r.handle == 0) return;
+        const reshade::api::resource_desc d = dev->get_resource_desc(r);
+        if (d.type != reshade::api::resource_type::texture_2d) return;
+        tl_cur.handle = r.handle;
+        tl_cur.w = d.texture.width;
+        tl_cur.h = d.texture.height;
+        tl_cur.fmt = (unsigned)d.texture.format;
+    }
+
+    void count_verts(unsigned long long n, unsigned long long instances, bool small_shape)
+    {
+        if (!g_on.load(std::memory_order_relaxed)) return;
+        if (!g_verbose.load(std::memory_order_relaxed)) return;
+        g_draws.fetch_add(1, std::memory_order_relaxed);
+        if (!g_first_draw.exchange(true, std::memory_order_relaxed))
+            mgpu::diag::info("[UIP] first draw event seen");
+        if (tl_cur.handle == 0) return;
+        tl_cur.draws += 1;
+        if (small_shape) tl_cur.tiny += 1;
+        tl_cur.vertices += n * (instances ? instances : 1ull);
+    }
+
+    // Returns true when the draw was redirected to the private UI texture.
+    // scene_shape: this draw is a full-screen 3-vertex/3-index triangle, i.e.
+    // the game's scene composite that must stay on the game backbuffer.
+    bool maybe_redirect(reshade::api::command_list *cl, bool scene_shape, bool ui_like)
+    {
+        if (!(g_redirect.load(std::memory_order_relaxed) || g_verbose.load(std::memory_order_relaxed))) return false;
+        if (cl == nullptr) return false;
+        if (tl_cur.handle == 0 || tl_cur.fmt != 24u ||
+            tl_cur.w != g_w || tl_cur.h != g_h) return false;
+        // Tally 4K fmt-24 draw targets so on_present can identify the per-frame
+        // final scene+HUD target (>=2 draws/frame) rather than a one-draw
+        // offscreen pass recorded later in the same frame.
+        note_4k_target(tl_cur.handle, ui_like);
+        if (!g_redirect.load(std::memory_order_relaxed) || !g_ui_ready) return false;
+        const unsigned long long fnow = g_frame.load(std::memory_order_relaxed);
+        if (tl_frame_id != fnow)
+        {
+            tl_frame_id = fnow;
+            tl_frame_started = false;
+            tl_scene_done = 0u;
+            tl_scene_skipped = false;
+            tl_ui_session = false;
+            tl_bb_draws = 0;
+        }
+        // Only the game's presentation targets are eligible (swapchain back
+        // buffers, or the observed internal 4K scene+HUD composite targets).
+        const int ti = target_index(tl_cur.handle);
+        if (ti < 0 || ti >= 16) return false;
+        // Keep the FIRST draw on each presentation target of the frame on the
+        // game target: that is the scene composite. Every later draw - across
+        // any number of bind sessions (HUD, blood bottle, skill icons) - is UI
+        // and is redirected into the private UI RT, merged once per frame.
+        // Per-target bit: with an internal rotating composite target the frame
+        // can draw other 4K targets before this one, so a single frame-wide flag
+        // would mistake this target's scene draw for UI.
+        const unsigned tbit = 1u << (unsigned)ti;
+        if (!(tl_scene_done & tbit))
+        {
+            tl_scene_done |= tbit;
+            tl_frame_started = true;
+            if (g_scene_live.load(std::memory_order_relaxed))
+            {
+                tl_scene_skipped = true;
+                return false;
+            }
+            // Scene colour is blank (compile/splash/loading screen): the first
+            // target draw is the full-screen backdrop art, so let it fall
+            // through into the private UI RT too.
+        }
+        ++tl_bb_draws;
+        (void)scene_shape;
+        const unsigned long long frame_now = g_frame.load(std::memory_order_relaxed);
+        if (!tl_ui_session)
+        {
+            tl_in_api = true;
+            cl->bind_render_targets_and_depth_stencil(1, &g_ui_rtv, reshade::api::resource_view{});
+            if (tl_ui_epoch != frame_now)
+            {
+                const float clear[4] = { 0.f, 0.f, 0.f, 0.f };
+                cl->clear_render_target_view(g_ui_rtv, clear);
+                tl_ui_epoch = frame_now;
+            }
+            tl_clear_pending = false;
+            tl_in_api = false;
+            tl_ui_session = true;
+            const unsigned long long n = g_redir_sessions.fetch_add(1, std::memory_order_relaxed) + 1ull;
+            ++tl_sessions_epoch;
+            if (n <= 3ull)
+            {
+                char l[220];
+                snprintf(l, sizeof l, "[UIP] REDIRECT session #%llu f=%llu bb=0x%016llX -> ui=0x%016llX",
+                         n, g_frame.load(std::memory_order_relaxed), tl_cur.handle, g_ui_res.handle);
+                mgpu::diag::info(l);
+            }
+        }
+        g_redir_draws.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool scissor_is_full()
+    {
+        if (tl_scissor.right <= tl_scissor.left || tl_scissor.bottom <= tl_scissor.top)
+            return false;
+        return tl_scissor.left <= 0 && tl_scissor.top <= 0 &&
+               tl_scissor.right >= (int)g_w && tl_scissor.bottom >= (int)g_h;
+    }
+
+    bool detail_draw(const char *kind, unsigned long long n, unsigned long long inst)
+    {
+        if (!g_verbose.load(std::memory_order_relaxed)) return false;
+        if (!g_log_frames.load(std::memory_order_relaxed)) return false;
+        if (tl_cur.handle == 0 || tl_cur.w != g_w || tl_cur.h != g_h || tl_cur.fmt != 24u) return false;
+        char l[300];
+        snprintf(l, sizeof l,
+            "[UIP] DRAW f=%llu rt=0x%016llX%s %s n=%llu inst=%llu pipe=0x%016llX sc=(%d,%d)-(%d,%d)",
+            g_frame.load(std::memory_order_relaxed), tl_cur.handle,
+            (tl_cur.handle == g_bb.load(std::memory_order_relaxed)) ? " BB" : "",
+            kind, n, inst, tl_pipe,
+            (int)tl_scissor.left, (int)tl_scissor.top,
+            (int)tl_scissor.right, (int)tl_scissor.bottom);
+        mgpu::diag::info(l);
+        return true;
+    }
+
+    void on_bind_pipeline(reshade::api::command_list *, reshade::api::pipeline_stage,
+                          reshade::api::pipeline pipeline)
+    {
+        if (!g_on.load(std::memory_order_relaxed)) return;
+        tl_pipe = pipeline.handle;
+    }
+
+    void on_bind_scissor_rects(reshade::api::command_list *, uint32_t, uint32_t count,
+                               const reshade::api::rect *rects)
+    {
+        if (!g_on.load(std::memory_order_relaxed)) return;
+        if (count != 0u && rects != nullptr) tl_scissor = rects[0];
+    }
+
+    bool on_draw(reshade::api::command_list *cl, uint32_t vertex_count,
+                 uint32_t instance_count, uint32_t, uint32_t)
+    {
+        const bool scene_shape = (vertex_count == 3u && scissor_is_full());
+        const bool ui_like = (vertex_count <= 24u) && !scene_shape;
+        maybe_redirect(cl, scene_shape, ui_like);
+        detail_draw("vtx", vertex_count, instance_count);
+        count_verts(vertex_count, instance_count, ui_like);
+        return false;
+    }
+
+    bool on_draw_indexed(reshade::api::command_list *cl, uint32_t index_count,
+                         uint32_t instance_count, uint32_t, int32_t, uint32_t)
+    {
+        if (!g_on.load(std::memory_order_relaxed)) return false;
+        const bool scene_shape = (index_count == 3u && scissor_is_full());
+        const bool ui_like = (index_count <= 24u) && !scene_shape;
+        maybe_redirect(cl, scene_shape, ui_like);
+        detail_draw("idx", index_count, instance_count);
+        if (!g_verbose.load(std::memory_order_relaxed)) return false;
+        g_draws.fetch_add(1, std::memory_order_relaxed);
+        if (!g_first_draw.exchange(true, std::memory_order_relaxed))
+            mgpu::diag::info("[UIP] first draw_indexed event seen");
+        if (tl_cur.handle == 0) return false;
+        tl_cur.draws += 1;
+        if (index_count <= 24u) tl_cur.tiny += 1;
+        tl_cur.indices += (unsigned long long)index_count * (instance_count ? instance_count : 1ull);
+        return false;
+    }
+
+    void on_present(reshade::api::command_queue *, reshade::api::swapchain *swapchain,
+                    const reshade::api::rect *, const reshade::api::rect *,
+                    uint32_t, const reshade::api::rect *)
+    {
+        if (!g_on.load(std::memory_order_relaxed) || swapchain == nullptr) return;
+        if (g_chain != nullptr &&
+            reinterpret_cast<void *>(static_cast<uintptr_t>(swapchain->get_native())) != g_chain)
+            return;
+        flush_tl();
+        tl_ui_session = false;
+        tl_bb_draws = 0;
+        tl_scene_skipped = false;
+        tl_frame_started = false;
+        tl_frame_id = ~0ull;
+        g_bb.store(swapchain->get_current_back_buffer().handle, std::memory_order_relaxed);
+        cache_backbuffers(swapchain);
+        cache_final_target(take_frame_final_target());
+        const unsigned long long f = g_frame.fetch_add(1, std::memory_order_relaxed) + 1ull;
+        if (!g_verbose.load(std::memory_order_relaxed)) return;
+        g_log_frames.store((f % 300ull) == 0ull || (f % 300ull) == 1ull,
+                           std::memory_order_relaxed);
+        if (f > 0ull && (f % 300ull) == 0ull)
+            report(f);
+    }
+}
+
+void init(reshade::api::device *device, reshade::api::swapchain *swapchain,
+          unsigned screen_w, unsigned screen_h)
+{
+    if (screen_w == 0 || screen_h == 0) return;
+    g_w = screen_w; g_h = screen_h;
+    g_dev = device;
+    if (swapchain != nullptr)
+        g_chain = reinterpret_cast<void *>(static_cast<uintptr_t>(swapchain->get_native()));
+    cache_backbuffers(swapchain);
+    const bool probe_on = (mgpu::gpu1::ui_ini_read("UIProbe", 0) == 1);
+    const bool redir_on = (mgpu::gpu1::ui_ini_read("UIRedirect", 0) == 1);
+    if (!probe_on && !redir_on) return;
+    if (g_on.exchange(true)) return;
+    g_verbose.store(probe_on, std::memory_order_relaxed);
+    if (!g_registered)
+    {
+        g_registered = true;
+        reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_rtv_dsv);
+        reshade::register_event<reshade::addon_event::draw>(on_draw);
+        reshade::register_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
+        reshade::register_event<reshade::addon_event::bind_pipeline>(on_bind_pipeline);
+        reshade::register_event<reshade::addon_event::bind_scissor_rects>(on_bind_scissor_rects);
+        reshade::register_event<reshade::addon_event::present>(on_present);
+    }
+    if (redir_on && g_dev != nullptr && !g_ui_ready)
+    {
+        g_redirect.store(true);
+        reshade::api::resource_desc d(3840u, 2160u, 1u, 1u,
+            reshade::api::format::r10g10b10a2_unorm, 1u,
+            reshade::api::memory_heap::gpu_only,
+            reshade::api::resource_usage::render_target |
+            reshade::api::resource_usage::shader_resource |
+            reshade::api::resource_usage::copy_source);
+        // Use the live screen size, not the constant above, when it is known.
+        d.texture.width = g_w;
+        d.texture.height = g_h;
+        bool ok = g_dev->create_resource(d, nullptr, reshade::api::resource_usage::render_target, &g_ui_res);
+        if (ok && g_ui_res.handle != 0)
+        {
+            reshade::api::resource_view_desc vd(reshade::api::format::r10g10b10a2_unorm);
+            ok = g_dev->create_resource_view(g_ui_res, reshade::api::resource_usage::render_target, vd, &g_ui_rtv);
+        }
+        else ok = false;
+        g_ui_ready = ok;
+        char l[220];
+        if (ok)
+            snprintf(l, sizeof l, "[UIP] UIREDIRECT READY: private UI RT 0x%016llX rtv=0x%016llX at %ux%u",
+                     g_ui_res.handle, g_ui_rtv.handle, g_w, g_h);
+        else
+            snprintf(l, sizeof l, "[UIP] UIREDIRECT FAILED: could not create private UI RT at %ux%u", g_w, g_h);
+        mgpu::diag::info(l);
+    }
+    if (probe_on)
+    {
+        char l[220];
+        snprintf(l, sizeof l,
+            "[UIP] UI PROBE ON (UIProbe=1): observe-only D3D12 bind/draw probe at %ux%u; "
+            "reports every 300 presents, 2-frame epoch detail at each report boundary.", screen_w, screen_h);
+        mgpu::diag::info(l);
+    }
+}
+
+void shutdown()
+{
+    if (!g_registered) return;
+    g_registered = false;
+    reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_rtv_dsv);
+    reshade::unregister_event<reshade::addon_event::draw>(on_draw);
+    reshade::unregister_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
+    reshade::unregister_event<reshade::addon_event::bind_pipeline>(on_bind_pipeline);
+    reshade::unregister_event<reshade::addon_event::bind_scissor_rects>(on_bind_scissor_rects);
+    reshade::unregister_event<reshade::addon_event::present>(on_present);
+    g_on.store(false);
+}
+
+bool on() { return g_on.load(std::memory_order_relaxed); }
+
+void set_scene_live(bool live)
+{
+    g_scene_live.store(live, std::memory_order_relaxed);
+}
+
+void *redirect_texture()
+{
+    if (!g_redirect.load(std::memory_order_relaxed) || !g_ui_ready) return nullptr;
+    if (g_ui_res.handle == 0) return nullptr;
+    return reinterpret_cast<void *>(static_cast<uintptr_t>(g_ui_res.handle));
+}
+}   // namespace mgpu::ui_probe
+
